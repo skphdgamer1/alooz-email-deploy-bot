@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Discord temporary email bot, powered by the free mail.tm / mail.gw APIs."""
+"""Discord temporary email bot, powered by Guerrilla Mail, with mail.tm as backup."""
 
 import asyncio
+import html
 import io
 import json
 import logging
@@ -15,8 +16,9 @@ import discord
 from discord import app_commands
 from discord.ext import tasks
 
-# Both services share one API; the second is used if the first fails
-PROVIDERS = ("https://api.mail.tm", "https://api.mail.gw")
+# Guerrilla Mail is tried first; mail.tm is the backup
+GUERRILLA = "https://api.guerrillamail.com/ajax.php"
+MAILTM = "https://api.mail.tm"
 FIRST_NAMES = ("alex", "sam", "rahim", "karim", "nadia", "sara", "tanvir", "mitu",
                "john", "emma", "arif", "rafi", "lina", "omar", "maya", "nabil")
 LAST_NAMES = ("ahmed", "khan", "hasan", "islam", "smith", "brown", "roy", "das",
@@ -138,7 +140,7 @@ class TempMailBot(discord.Client):
 
     async def box_api(self, box, method, path):
         """Call the API for one mailbox, renewing the token if it expired."""
-        base = box.get("api", PROVIDERS[0])
+        base = box.get("api", MAILTM)
         status, data = await self.api(base, method, path, box.get("token"))
         if status == 401:
             status, auth = await self.api(base, "POST", "/token", json={
@@ -154,15 +156,80 @@ class TempMailBot(discord.Client):
 
     async def create_box(self):
         errors = []
-        for base in PROVIDERS:
+        for name, create in (("Guerrilla Mail", self.create_guerrilla),
+                             ("mail.tm", self.create_mailtm)):
             try:
-                return await self.create_on(base)
+                return await create()
             except MailError as error:
-                log.error("%s failed: %s", base, error)
-                errors.append(f"{base.split('//')[1]}: {error}")
+                log.error("%s failed: %s", name, error)
+                errors.append(f"{name}: {error}")
         raise MailError("Could not create an email.\n" + "\n".join(errors))
 
-    async def create_on(self, base):
+    # ---------- Guerrilla Mail ----------
+
+    async def guerrilla(self, function, sid=None, **params):
+        params.update(f=function, ip="127.0.0.1", agent="TempMailBot")
+        if sid:
+            params["sid_token"] = sid
+        try:
+            async with self.http_session.get(GUERRILLA, params=params) as resp:
+                if resp.status != 200:
+                    raise MailError(f"refused the request (HTTP {resp.status})")
+                return await resp.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError) as error:
+            raise MailError(f"Mail server unreachable ({type(error).__name__})") from error
+
+    async def create_guerrilla(self):
+        session = await self.guerrilla("get_email_address")
+        sid = (session or {}).get("sid_token")
+        if not sid:
+            raise MailError("no session returned")
+        # A long random part, because anyone who knows a name can open its inbox
+        data = await self.guerrilla("set_email_user", sid,
+                                    email_user=random_name() + secrets.token_hex(3))
+        if not (data or {}).get("email_addr"):
+            raise MailError("no address returned")
+        box = {"api": GUERRILLA, "address": data["email_addr"],
+               "token": data.get("sid_token", sid), "seen": []}
+        # Skip the welcome message the service puts in new inboxes
+        box["seen"] = [m["id"] for m in await self.list_messages(box)]
+        return box
+
+    async def list_messages(self, box):
+        if box.get("api") != GUERRILLA:
+            return members(await self.box_api(box, "GET", "/messages"))
+        data = await self.guerrilla("check_email", box["token"], seq=0)
+        if (data or {}).get("email") not in (None, box["address"]):
+            # The session expired: reopen the same address
+            restored = await self.guerrilla("set_email_user", box["token"],
+                                            email_user=box["address"].split("@")[0])
+            box["token"] = restored.get("sid_token", box["token"])
+            self.save()
+            data = await self.guerrilla("check_email", box["token"], seq=0)
+        return [{"id": str(m["mail_id"]),
+                 "subject": html.unescape(m.get("mail_subject") or ""),
+                 "from": {"address": m.get("mail_from") or "unknown"}}
+                for m in (data or {}).get("list", [])]
+
+    async def get_message(self, box, message_id):
+        if box.get("api") != GUERRILLA:
+            return await self.box_api(box, "GET", f"/messages/{message_id}")
+        data = await self.guerrilla("fetch_email", box["token"], email_id=message_id)
+        if not data:
+            raise MailError("That message is no longer available")
+        return {"subject": html.unescape(data.get("mail_subject") or ""),
+                "from": {"address": data.get("mail_from") or "unknown"},
+                "html": [data.get("mail_body") or ""]}
+
+    async def delete_box(self, box):
+        if box.get("api") == GUERRILLA:
+            await self.guerrilla("forget_me", box["token"], email_addr=box["address"])
+        else:
+            await self.box_api(box, "DELETE", f"/accounts/{box['id']}")
+
+    # ---------- mail.tm ----------
+
+    async def create_mailtm(self, base=MAILTM):
         status, data = await self.api(base, "GET", "/domains")
         if status != 200:
             raise MailError(f"refused the request (HTTP {status})")
@@ -192,11 +259,11 @@ class TempMailBot(discord.Client):
             if self.boxes.get(user_id) is not box:
                 continue
             try:
-                messages = members(await self.box_api(box, "GET", "/messages"))
+                messages = await self.list_messages(box)
                 for item in reversed(messages):
                     if item["id"] in box["seen"]:
                         continue
-                    full = await self.box_api(box, "GET", f"/messages/{item['id']}")
+                    full = await self.get_message(box, item["id"])
                     await self.deliver(int(user_id), full)
                     box["seen"] = (box["seen"] + [item["id"]])[-100:]
                     self.save()
@@ -224,7 +291,7 @@ def render(message):
     embed = discord.Embed(title=(message.get("subject") or "(no subject)")[:256],
                           description=body[:3500], color=0x5865F2)
     embed.add_field(name="From", value=sender[:1024], inline=False)
-    embed.set_footer(text="Powered by mail.tm / mail.gw")
+    embed.set_footer(text="Powered by Guerrilla Mail / mail.tm")
     result = {"embed": embed}
     if len(body) > 3500:
         result["file"] = discord.File(io.BytesIO(body.encode()), filename="message.txt")
@@ -251,7 +318,7 @@ async def new_email(interaction: discord.Interaction):
     bot.save()
     if old:
         try:
-            await bot.box_api(old, "DELETE", f"/accounts/{old['id']}")
+            await bot.delete_box(old)
         except MailError:
             pass
     await interaction.followup.send(
@@ -268,7 +335,7 @@ async def show_email(interaction: discord.Interaction):
 @app_commands.checks.cooldown(2, 10)
 async def inbox(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
-    messages = members(await bot.box_api(box_of(interaction), "GET", "/messages"))
+    messages = await bot.list_messages(box_of(interaction))
     lines = [f"**{n}.** {discord.utils.escape_markdown((m.get('subject') or '(no subject)')[:80])}"
              f" — `{(m.get('from') or {}).get('address', 'unknown')[:60]}`"
              for n, m in enumerate(messages[:10], 1)]
@@ -282,10 +349,10 @@ async def inbox(interaction: discord.Interaction):
 async def read(interaction: discord.Interaction, number: app_commands.Range[int, 1, 30]):
     await interaction.response.defer(ephemeral=True)
     box = box_of(interaction)
-    messages = members(await bot.box_api(box, "GET", "/messages"))
+    messages = await bot.list_messages(box)
     if number > len(messages):
         raise MailError("No message with that number")
-    full = await bot.box_api(box, "GET", f"/messages/{messages[number - 1]['id']}")
+    full = await bot.get_message(box, messages[number - 1]["id"])
     await interaction.followup.send(ephemeral=True, **render(full))
 
 
@@ -293,7 +360,7 @@ async def read(interaction: discord.Interaction, number: app_commands.Range[int,
 async def delete(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     box = box_of(interaction)
-    await bot.box_api(box, "DELETE", f"/accounts/{box['id']}")
+    await bot.delete_box(box)
     bot.boxes.pop(str(interaction.user.id), None)
     bot.save()
     await interaction.followup.send("🗑️ Email deleted.", ephemeral=True)
