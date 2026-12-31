@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Discord temporary email bot, powered by the free mail.tm API."""
+"""Discord temporary email bot, powered by the free mail.tm / mail.gw APIs."""
 
 import asyncio
 import io
@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import secrets
-import string
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -16,7 +15,12 @@ import discord
 from discord import app_commands
 from discord.ext import tasks
 
-API = "https://api.mail.tm"
+# Both services share one API; the second is used if the first fails
+PROVIDERS = ("https://api.mail.tm", "https://api.mail.gw")
+FIRST_NAMES = ("alex", "sam", "rahim", "karim", "nadia", "sara", "tanvir", "mitu",
+               "john", "emma", "arif", "rafi", "lina", "omar", "maya", "nabil")
+LAST_NAMES = ("ahmed", "khan", "hasan", "islam", "smith", "brown", "roy", "das",
+              "miller", "rahman", "sarkar", "wilson", "akter", "chowdhury")
 TOKEN = os.environ.get("DISCORD_TOKEN", "")
 OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
 DATA_FILE = Path(os.environ.get("DATA_FILE", "data/data.json"))
@@ -68,15 +72,17 @@ def body_of(message):
 
 
 def members(payload):
-    """mail.tm returns either a plain list or a hydra collection."""
+    """Accept a plain list, "hydra:member" or "member" collections."""
     if isinstance(payload, list):
         return payload
-    return (payload or {}).get("hydra:member", [])
+    payload = payload or {}
+    return payload.get("hydra:member") or payload.get("member") or []
 
 
-def random_string(length):
-    alphabet = string.ascii_lowercase + string.digits
-    return "".join(secrets.choice(alphabet) for _ in range(length))
+def random_name():
+    """A name-like mailbox, for example rahim.ahmed4821."""
+    return (f"{secrets.choice(FIRST_NAMES)}.{secrets.choice(LAST_NAMES)}"
+            f"{secrets.randbelow(9000) + 1000}")
 
 
 class TempMailBot(discord.Client):
@@ -118,12 +124,12 @@ class TempMailBot(discord.Client):
 
     # ---------- mail.tm ----------
 
-    async def api(self, method, path, token=None, **kwargs):
+    async def api(self, base, method, path, token=None, **kwargs):
         headers = {"Accept": "application/ld+json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         try:
-            async with self.http_session.request(method, API + path, headers=headers, **kwargs) as resp:
+            async with self.http_session.request(method, base + path, headers=headers, **kwargs) as resp:
                 if resp.status == 204:
                     return 204, None
                 return resp.status, await resp.json(content_type=None)
@@ -132,36 +138,51 @@ class TempMailBot(discord.Client):
 
     async def box_api(self, box, method, path):
         """Call the API for one mailbox, renewing the token if it expired."""
-        status, data = await self.api(method, path, box.get("token"))
+        base = box.get("api", PROVIDERS[0])
+        status, data = await self.api(base, method, path, box.get("token"))
         if status == 401:
-            status, auth = await self.api("POST", "/token", json={
+            status, auth = await self.api(base, "POST", "/token", json={
                 "address": box["address"], "password": box["password"]})
             if status != 200:
                 raise MailError("This mailbox has expired. Use /new")
             box["token"] = auth["token"]
             self.save()
-            status, data = await self.api(method, path, box["token"])
+            status, data = await self.api(base, method, path, box["token"])
         if status >= 400:
             raise MailError(f"Mail server error (HTTP {status})")
         return data
 
     async def create_box(self):
-        status, data = await self.api("GET", "/domains")
-        domains = [d["domain"] for d in members(data) if d.get("isActive", True)]
-        if status != 200 or not domains:
-            raise MailError("No email domain is available right now")
-        address = f"{random_string(10)}@{domains[0]}"
+        errors = []
+        for base in PROVIDERS:
+            try:
+                return await self.create_on(base)
+            except MailError as error:
+                log.error("%s failed: %s", base, error)
+                errors.append(f"{base.split('//')[1]}: {error}")
+        raise MailError("Could not create an email.\n" + "\n".join(errors))
+
+    async def create_on(self, base):
+        status, data = await self.api(base, "GET", "/domains")
+        if status != 200:
+            raise MailError(f"refused the request (HTTP {status})")
+        domains = [d["domain"] for d in members(data)
+                   if d.get("isActive", True) and not d.get("isPrivate", False)]
+        if not domains:
+            log.error("No usable domain in response: %.300s", data)
+            raise MailError("no email domain available")
+        address = f"{random_name()}@{domains[0]}"
         password = secrets.token_urlsafe(18)
-        status, account = await self.api("POST", "/accounts", json={
+        status, account = await self.api(base, "POST", "/accounts", json={
             "address": address, "password": password})
         if status != 201:
-            raise MailError(f"Could not create the email (HTTP {status}). Try again shortly")
-        status, auth = await self.api("POST", "/token", json={
+            raise MailError(f"could not create the mailbox (HTTP {status})")
+        status, auth = await self.api(base, "POST", "/token", json={
             "address": address, "password": password})
         if status != 200:
-            raise MailError("Login to the new mailbox failed. Try again")
-        return {"id": account["id"], "address": address, "password": password,
-                "token": auth["token"], "seen": []}
+            raise MailError(f"mailbox login failed (HTTP {status})")
+        return {"api": base, "id": account["id"], "address": address,
+                "password": password, "token": auth["token"], "seen": []}
 
     # ---------- background delivery ----------
 
@@ -203,7 +224,7 @@ def render(message):
     embed = discord.Embed(title=(message.get("subject") or "(no subject)")[:256],
                           description=body[:3500], color=0x5865F2)
     embed.add_field(name="From", value=sender[:1024], inline=False)
-    embed.set_footer(text="Powered by mail.tm")
+    embed.set_footer(text="Powered by mail.tm / mail.gw")
     result = {"embed": embed}
     if len(body) > 3500:
         result["file"] = discord.File(io.BytesIO(body.encode()), filename="message.txt")
