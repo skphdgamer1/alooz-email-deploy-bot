@@ -11,6 +11,9 @@ UNIT="/etc/systemd/system/$SERVICE.service"
 RUN_USER="tempmail"
 COMMAND="/usr/local/bin/tempmail"
 
+# The bot runs as its own user, so installed files must be readable by it
+umask 022
+
 G='\033[0;32m'; R='\033[0;31m'; Y='\033[1;33m'; C='\033[0;36m'; N='\033[0m'
 ok()   { echo -e "${G}[OK]${N} $*"; }
 warn() { echo -e "${Y}[!]${N} $*"; }
@@ -82,7 +85,8 @@ preflight() {
 
 find_python() {
     local p
-    for p in python3.13 python3.12 python3.11 python3.10 python3.9 python3; do
+    # System interpreters only: one under /root cannot be run by the bot user
+    for p in /usr/bin/python3{.13,.12,.11,.10,.9,}; do
         if command -v "$p" >/dev/null && "$p" -c 'import sys; sys.exit(sys.version_info < (3, 9))'; then
             echo "$p"; return 0
         fi
@@ -173,12 +177,18 @@ setup_app() {
     download bot.py && download install.sh || return 1
     chmod 755 "$APP_DIR" "$APP_DIR/install.sh"
 
+    id "$RUN_USER" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin "$RUN_USER" || return 1
+
     info "Installing Python libraries..."
+    # Rebuild an environment that the bot user cannot run
+    runuser -u "$RUN_USER" -- "$APP_DIR/venv/bin/python" -c '' 2>/dev/null || rm -rf "$APP_DIR/venv"
     [[ -x $APP_DIR/venv/bin/python ]] || "$(find_python)" -m venv "$APP_DIR/venv" || return 1
     "$APP_DIR/venv/bin/pip" install -q --upgrade pip "discord.py>=2.4,<3" \
         || { err "Library installation failed."; return 1; }
+    chmod -R a+rX "$APP_DIR/venv"
+    runuser -u "$RUN_USER" -- "$APP_DIR/venv/bin/python" -c 'import discord' \
+        || { err "The bot user cannot run Python. Check: namei -l $APP_DIR/venv/bin/python"; return 1; }
 
-    id "$RUN_USER" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin "$RUN_USER" || return 1
     chown -R "$RUN_USER" "$APP_DIR/data"
     chmod 700 "$APP_DIR/data"
 
